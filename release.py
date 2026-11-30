@@ -5,6 +5,7 @@ Automates making releases for Godot project.
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,9 +18,10 @@ def get_editor():
     if env_editor:
         return env_editor
     
-    # Fallback to common editors
+    # Fallback to common editors, check if they exist
     for editor in ['vim', 'nano', 'emacs']:
-        return editor
+        if shutil.which(editor):
+            return editor
     return 'vim'
 
 def update_project_godot(project_path: Path, version: str) -> bool:
@@ -74,14 +76,14 @@ def bump_android_version_code(presets_path: Path) -> int:
     print(f"Bumped Android versionCode from {current_code} to {new_version_code} in export_presets.cfg")
     return new_version_code
 
-def update_release_md(release_path: Path, version: str) -> tuple[bool, str | None]:
-    """Update first line of RELEASE.md to have correct version, return changelog lines"""
+def update_release_md(release_path: Path, version: str) -> bool:
+    """Update first line of RELEASE.md to have correct version"""
     content = release_path.read_text()
     lines = content.splitlines(keepends=True)
     
     if not lines:
         print("Error: RELEASE.md is empty")
-        return False, None
+        return False
     
     # First line pattern: "Tango.gd | v1.4.1" or similar
     first_line = lines[0]
@@ -98,10 +100,7 @@ def update_release_md(release_path: Path, version: str) -> tuple[bool, str | Non
     lines[0] = new_first_line
     release_path.write_text(''.join(lines))
     print(f"Updated RELEASE.md first line to v{version}")
-    
-    # Extract changelog (all lines after first)
-    changelog = ''.join(lines[1:]) if len(lines) > 1 else ""
-    return True, changelog
+    return True
 
 def open_editor(filepath: Path) -> bool:
     """Open file in editor"""
@@ -128,7 +127,7 @@ def create_changelog(changelog_text: str, version_code: int, repo_root: Path) ->
     print(f"Created changelog at {changelog_path}")
     return True
 
-def commit_changes(version: str, version_code: int, repo_root: Path) -> bool:
+def commit_changes(version: str, version_code: int, repo_root: Path, *, dry: bool) -> bool:
     """Commit changes"""
     try:
         # Add all relevant files including changelog
@@ -141,32 +140,42 @@ def commit_changes(version: str, version_code: int, repo_root: Path) -> bool:
             if changelog_file.exists():
                 files_to_add.append(str(changelog_file.relative_to(repo_root)))
         
-        subprocess.run(['git', 'add'] + files_to_add, check=True)
-        subprocess.run(['git', 'commit', '-m', f'Release v{version}'], check=True)
+        if dry:
+            print(f"DRY: git add {' '.join(files_to_add)}")
+            print(f"DRY: git commit -m 'Release v{version}")
+        else:
+            subprocess.run(['git', 'add'] + files_to_add, check=True)
+            subprocess.run(['git', 'commit', '-m', f'Release v{version}'], check=True)
         print(f"Committed changes as 'Release v{version}'")
         return True
     except subprocess.CalledProcessError as e:
         print(f"Error committing changes: {e}")
         return False
 
-def create_tag(version: str, release_path: Path) -> bool:
+def create_tag(version: str, release_path: Path, *, dry: bool) -> bool:
     """Create annotated tag"""
     tag_name = f"v{version}"
     try:
-        subprocess.run([
-            'git', 'tag', '--annotate', '--cleanup=whitespace',
-            '--file', str(release_path), tag_name
-        ], check=True)
+        if dry:
+            print(f"DRY: git tag --annotate --cleanup=whitespace --file {release_path} {tag_name}")
+        else:
+            subprocess.run([
+                'git', 'tag', '--annotate', '--cleanup=whitespace',
+                '--file', str(release_path), tag_name
+            ], check=True)
         print(f"Created tag {tag_name}")
         return True
     except subprocess.CalledProcessError as e:
         print(f"Error creating tag: {e}")
         return False
 
-def push_tag() -> bool:
+def push_tag(*, dry: bool) -> bool:
     """Push tag"""
     try:
-        subprocess.run(['git', 'push', '--tags'], check=True)
+        if dry:
+            print("DRY: git push --tags")
+        else:
+            subprocess.run(['git', 'push', '--tags'], check=True)
         print("Pushed tag")
         return True
     except subprocess.CalledProcessError as e:
@@ -181,9 +190,11 @@ def confirm(prompt: str) -> bool:
 def main():
     parser = argparse.ArgumentParser(description='Automate Godot project releases')
     parser.add_argument('version', help='Semantic version (e.g., 1.5.0)')
+    parser.add_argument('--dry', '-d', help="Dry run, do not commit or tag.", action="store_true")
     args = parser.parse_args()
     
     version = str(args.version)
+    dry = bool(args.dry)
     
     # Validate version format
     if not re.match(r'^\d+\.\d+\.\d+$', version):
@@ -207,9 +218,8 @@ def main():
     if version_code == 0:
         sys.exit(1)
     
-    # Update RELEASE.md first line and get changelog
-    success, changelog = update_release_md(release_path, version)
-    if not success:
+    # Update RELEASE.md first line
+    if not update_release_md(release_path, version):
         sys.exit(1)
     
     # Open RELEASE.md for user editing
@@ -226,7 +236,7 @@ def main():
         sys.exit(1)
     
     # Commit changes
-    if not commit_changes(version, version_code, repo_root):
+    if not commit_changes(version, version_code, repo_root, dry=dry):
         sys.exit(1)
     
     # Ask if prepared for release
@@ -237,11 +247,11 @@ def main():
         sys.exit(0)
     
     # Create tag
-    if not create_tag(version, release_path):
+    if not create_tag(version, release_path, dry=dry):
         sys.exit(1)
     
     # Push tag
-    if not push_tag():
+    if not push_tag(dry=dry):
         sys.exit(1)
     
     print("\n" + "=" * 50)
