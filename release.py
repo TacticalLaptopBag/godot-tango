@@ -173,8 +173,10 @@ def push_tag(*, dry: bool) -> bool:
     """Push tag"""
     try:
         if dry:
+            print("DRY: git push")
             print("DRY: git push --tags")
         else:
+            subprocess.run(['git', 'push'], check=True)
             subprocess.run(['git', 'push', '--tags'], check=True)
         print("Pushed tag")
         return True
