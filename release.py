@@ -2,6 +2,7 @@
 """
 Automates making releases for Godot project.
 """
+import argparse
 import os
 import re
 import subprocess
@@ -37,60 +38,50 @@ def update_project_godot(project_path: Path, version: str) -> bool:
     print(f"Updated project.godot version to {version}")
     return True
 
-def bump_android_version_code(presets_path: Path, version: str) -> bool:
-    """Bump version/code for all Android presets in export_presets.cfg"""
+def get_current_version_code(presets_path: Path) -> int:
+    """Get the current highest version code from Android presets"""
+    content = presets_path.read_text()
+    # Find all version/code entries for Android presets
+    pattern = r'\[preset\.\d+\].*?platform="Android".*?version/code=(\d+)'
+    matches = re.findall(pattern, content, flags=re.DOTALL)
+    
+    if not matches:
+        return 0
+    
+    return max(int(code) for code in matches)
+
+def bump_android_version_code(presets_path: Path) -> int:
+    """Bump version/code for all Android presets in export_presets.cfg, return new version code"""
     content = presets_path.read_text()
     
-    # Parse version string to numeric code
-    # Convert 1.4.1 -> 10401 or similar
-    # For simplicity, use semantic version to code: major*10000 + minor*100 + patch
-    try:
-        parts = version.split('.')
-        major = int(parts[0]) if len(parts) > 0 else 0
-        minor = int(parts[1]) if len(parts) > 1 else 0
-        patch = int(parts[2]) if len(parts) > 2 else 0
-        version_code = major * 10000 + minor * 100 + patch
-    except ValueError:
-        # Fallback: increment current code
-        version_code = None
+    current_code = get_current_version_code(presets_path)
+    new_version_code = current_code + 1
     
     # Find all Android presets and bump version/code
     # Pattern: [preset.X] followed by platform="Android" then version/code=...
     preset_pattern = r'(\[preset\.(\d+)\].*?platform="Android".*?version/code=)(\d+)'
     
     def replace_version_code(match: re.Match[str]) -> str:
-        prefix = match.group(1)
-        old_code = int(match.group(3))
-        
-        if version_code is not None:
-            new_code = version_code
-        else:
-            new_code = old_code + 1
-        
-        # Ensure new code is greater than old
-        if new_code <= old_code:
-            new_code = old_code + 1
-            
-        return f"{prefix}{new_code}"
+        return f"{match.group(1)}{new_version_code}"
     
     new_content = re.sub(preset_pattern, replace_version_code, content, flags=re.DOTALL)
     
     if new_content == content:
         print(f"Warning: Could not find Android presets with version/code in {presets_path}")
-        return False
+        return current_code
     
     presets_path.write_text(new_content)
-    print("Bumped Android versionCode in export_presets.cfg")
-    return True
+    print(f"Bumped Android versionCode from {current_code} to {new_version_code} in export_presets.cfg")
+    return new_version_code
 
-def update_release_md(release_path: Path, version: str) -> bool:
-    """Update first line of RELEASE.md to have correct version"""
+def update_release_md(release_path: Path, version: str) -> tuple[bool, str | None]:
+    """Update first line of RELEASE.md to have correct version, return changelog lines"""
     content = release_path.read_text()
     lines = content.splitlines(keepends=True)
     
     if not lines:
         print("Error: RELEASE.md is empty")
-        return False
+        return False, None
     
     # First line pattern: "Tango.gd | v1.4.1" or similar
     first_line = lines[0]
@@ -107,7 +98,10 @@ def update_release_md(release_path: Path, version: str) -> bool:
     lines[0] = new_first_line
     release_path.write_text(''.join(lines))
     print(f"Updated RELEASE.md first line to v{version}")
-    return True
+    
+    # Extract changelog (all lines after first)
+    changelog = ''.join(lines[1:]) if len(lines) > 1 else ""
+    return True, changelog
 
 def open_editor(filepath: Path) -> bool:
     """Open file in editor"""
@@ -120,10 +114,34 @@ def open_editor(filepath: Path) -> bool:
         print(f"Error opening editor: {e}")
         return False
 
-def commit_changes(version: str) -> bool:
+def create_changelog(changelog_text: str, version_code: int, repo_root: Path) -> bool:
+    """Create changelog file in fastlane/metadata/android/en-US/changelogs/"""
+    if not changelog_text or not changelog_text.strip():
+        print("Warning: Changelog is empty, skipping changelog file creation")
+        return True
+    
+    changelog_dir = repo_root / 'fastlane' / 'metadata' / 'android' / 'en-US' / 'changelogs'
+    changelog_dir.mkdir(parents=True, exist_ok=True)
+    
+    changelog_path = changelog_dir / f"{version_code}.txt"
+    changelog_path.write_text(changelog_text)
+    print(f"Created changelog at {changelog_path}")
+    return True
+
+def commit_changes(version: str, version_code: int, repo_root: Path) -> bool:
     """Commit changes"""
     try:
-        subprocess.run(['git', 'add', 'project.godot', 'export_presets.cfg', 'RELEASE.md'], check=True)
+        # Add all relevant files including changelog
+        changelog_dir = repo_root / 'fastlane' / 'metadata' / 'android' / 'en-US' / 'changelogs'
+        files_to_add = ['project.godot', 'export_presets.cfg', 'RELEASE.md']
+        
+        # Add changelog if it exists
+        if changelog_dir.exists():
+            changelog_file = changelog_dir / f"{version_code}.txt"
+            if changelog_file.exists():
+                files_to_add.append(str(changelog_file.relative_to(repo_root)))
+        
+        subprocess.run(['git', 'add'] + files_to_add, check=True)
         subprocess.run(['git', 'commit', '-m', f'Release v{version}'], check=True)
         print(f"Committed changes as 'Release v{version}'")
         return True
@@ -161,12 +179,11 @@ def confirm(prompt: str) -> bool:
     return response in ('y', 'yes')
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: python release.py <version>")
-        print("Example: python release.py 1.5.0")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description='Automate Godot project releases')
+    parser.add_argument('version', help='Semantic version (e.g., 1.5.0)')
+    args = parser.parse_args()
     
-    version = sys.argv[1]
+    version = str(args.version)
     
     # Validate version format
     if not re.match(r'^\d+\.\d+\.\d+$', version):
@@ -185,20 +202,31 @@ def main():
     if not update_project_godot(project_path, version):
         sys.exit(1)
     
-    # Bump Android versionCode
-    if not bump_android_version_code(presets_path, version):
+    # Bump Android versionCode (incremental)
+    version_code = bump_android_version_code(presets_path)
+    if version_code == 0:
         sys.exit(1)
     
-    # Update RELEASE.md first line
-    if not update_release_md(release_path, version):
+    # Update RELEASE.md first line and get changelog
+    success, changelog = update_release_md(release_path, version)
+    if not success:
         sys.exit(1)
     
     # Open RELEASE.md for user editing
     print("\nOpening RELEASE.md for you to update...")
     open_editor(release_path)
     
+    # Read updated RELEASE.md to get final changelog
+    content = release_path.read_text()
+    lines = content.splitlines(keepends=True)
+    final_changelog = ''.join(lines[1:]) if len(lines) > 1 else ""
+    
+    # Create changelog file
+    if not create_changelog(final_changelog, version_code, repo_root):
+        sys.exit(1)
+    
     # Commit changes
-    if not commit_changes(version):
+    if not commit_changes(version, version_code, repo_root):
         sys.exit(1)
     
     # Ask if prepared for release
@@ -217,7 +245,7 @@ def main():
         sys.exit(1)
     
     print("\n" + "=" * 50)
-    print(f"Release v{version} completed successfully!")
+    print(f"Release v{version} (version code {version_code}) completed successfully!")
 
 if __name__ == '__main__':
     main()
